@@ -392,7 +392,13 @@ func TestSessionsSurviveRestartWithSecret(t *testing.T) {
 // Everything must work behind a proxy that strips a path prefix.
 func TestPathPrefix(t *testing.T) {
 	t.Parallel()
-	target, _ := url.Parse(start(t, Options{BasePath: "/emsg"}))
+	for name, known := range map[string]string{"known": "/emsg", "unknown": ""} {
+		t.Run(name, func(t *testing.T) { testPathPrefix(t, known) })
+	}
+}
+
+func testPathPrefix(t *testing.T, known string) {
+	target, _ := url.Parse(start(t, Options{BasePath: known}))
 	front := httptest.NewServer(http.StripPrefix("/emsg", httputil.NewSingleHostReverseProxy(target)))
 	defer front.Close()
 	base := front.URL + "/emsg"
@@ -402,17 +408,22 @@ func TestPathPrefix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cookie.Path != "/emsg" {
+		if cookie.Path != "/"+strings.Trim(known, "/") {
 			t.Errorf("cookie path is %q", cookie.Path)
 		}
 		chatURL, err := res.Location()
 		if err != nil || !strings.HasPrefix(chatURL.Path, "/emsg/chat/") {
 			t.Fatalf("redirected to %v, %v", chatURL, err)
 		}
-		if res, _ := get(t, chatURL.String(), ""); !strings.Contains(res.Header.Get("Location"), "../?rid=") {
-			t.Errorf("logged out: redirected to %q", res.Header.Get("Location"))
+		loggedOut, _ := get(t, chatURL.String(), "")
+		if home, err := loggedOut.Location(); err != nil || home.Path != "/emsg/" || home.Query().Get("rid") != room {
+			t.Errorf("logged out: redirected to %v, %v", home, err)
 		}
-		for _, page := range []string{base + "/", chatURL.String(), chatURL.String() + "/"} {
+		pages := []string{base + "/", chatURL.String(), chatURL.String() + "/"}
+		if known != "" {
+			pages = append(pages, base)
+		}
+		for _, page := range pages {
 			res, body := get(t, page, cookie.Value)
 			if res.StatusCode != 200 {
 				t.Fatalf("%s: status %d", page, res.StatusCode)

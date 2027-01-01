@@ -238,11 +238,15 @@ function pingInterval(interval = 5000) {
 // A restarted server may not know this login any more. Offer a link instead of
 // reloading, which would clear the messages on screen.
 async function isLoggedOut() {
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(), 5000);
 	try {
-		const res = await fetch(location.href, { redirect: "manual" });
+		const res = await fetch(location.href, { redirect: "manual", signal: deadline.signal });
 		return res.type === "opaqueredirect";
 	} catch (e) {
 		return false; // no connection, keep trying
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -313,7 +317,8 @@ async function handleSubmit(e) {
 	if (!sock || sock.readyState !== WebSocket.OPEN) return;
 	sock.send(data);
 
-	input.value = "";
+	// Someone may have typed on while the encryption module was loading.
+	if (input.value === text) input.value = "";
 }
 
 function handleKeyPressEvent(e) {

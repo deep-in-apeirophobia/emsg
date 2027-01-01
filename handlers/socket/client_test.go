@@ -17,11 +17,18 @@ func stopped(c *client) bool {
 // A client that doesn't read must be dropped, without blocking the sender or
 // queueing without limit.
 func TestSlowClientIsDropped(t *testing.T) {
-	for name, size := range map[string]int{"many small": 10, "few large": 100 << 10} {
+	for name, tc := range map[string]struct{ size, fits int }{
+		"many small": {10, maxQueuedMessages},
+		"few large":  {100 << 10, maxQueuedBytes / (100 << 10)},
+	} {
 		c := newClient(nil, Identity{})
-		for i := 0; i < maxQueuedMessages+10; i++ {
-			c.enqueue(make([]byte, size))
+		for i := 0; i < tc.fits; i++ {
+			c.enqueue(make([]byte, tc.size))
 		}
+		if stopped(c) {
+			t.Errorf("%s messages: dropped too early", name)
+		}
+		c.enqueue(make([]byte, tc.size))
 		if !stopped(c) {
 			t.Errorf("%s messages: client still connected", name)
 		}

@@ -27,7 +27,7 @@ All of them are optional environment variables.
 | `MAX_CONNECTIONS` | `500` | Open chats in total. `0` is no limit, here and below |
 | `MAX_CONNECTIONS_PER_USER` | `5` | |
 | `MAX_CONNECTIONS_PER_IP` | `100` | Use `0` behind a proxy, where everyone has the proxy's address |
-| `BASE_PATH` | `/` | The path prefix, if a proxy serves the app under one and strips it |
+| `BASE_PATH` | `/` | The path prefix, such as `/emsg`, if a proxy serves the app under one and strips it |
 
 ### Encryption
 

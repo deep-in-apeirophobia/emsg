@@ -32,15 +32,15 @@ type Options struct {
 	// SessionSecret signs logins. Empty means a random one per start.
 	SessionSecret string
 	// BasePath is the path prefix a proxy serves the app under, such as
-	// /emsg. Links are relative; only the cookie needs it.
+	// /emsg. Without it, links are relative.
 	BasePath string
 }
 
 type server struct {
-	hub        *socket.Hub
-	sessions   *helpers.Sessions
-	tpl        *template.Template
-	cookiePath string
+	hub      *socket.Hub
+	sessions *helpers.Sessions
+	tpl      *template.Template
+	basePath string
 }
 
 type LoginParams struct {
@@ -73,10 +73,10 @@ func NewApp(opts Options) (*fiber.App, error) {
 		return nil, err
 	}
 	s := &server{
-		hub:        socket.NewHub(opts.Limits),
-		sessions:   sessions,
-		tpl:        tpl,
-		cookiePath: "/" + strings.Trim(opts.BasePath, "/"),
+		hub:      socket.NewHub(opts.Limits),
+		sessions: sessions,
+		tpl:      tpl,
+		basePath: "/" + strings.Trim(opts.BasePath, "/"),
 	}
 
 	app := fiber.New(fiber.Config{
@@ -105,7 +105,7 @@ func NewApp(opts Options) (*fiber.App, error) {
 }
 
 func (s *server) render(c *fiber.Ctx, name string, data PageData) error {
-	data.Base = basePath(c.Path())
+	data.Base = s.root(c)
 	var page bytes.Buffer
 	if err := s.tpl.ExecuteTemplate(&page, name, data); err != nil {
 		log.Error("Failed to render page: ", err)
@@ -116,9 +116,14 @@ func (s *server) render(c *fiber.Ctx, name string, data PageData) error {
 	return c.Send(page.Bytes())
 }
 
-// basePath is the relative way from a request path back to the app's root.
-func basePath(path string) string {
-	if up := strings.Count(path, "/") - 1; up > 0 {
+// root is the way from a page back to the app's root. With a known prefix it is
+// absolute: after the proxy strips the prefix, /emsg and /emsg/ look the same
+// here, but relative links resolve differently.
+func (s *server) root(c *fiber.Ctx) string {
+	if s.basePath != "/" {
+		return s.basePath + "/"
+	}
+	if up := strings.Count(c.Path(), "/") - 1; up > 0 {
 		return strings.Repeat("../", up)
 	}
 	return "./"
@@ -172,7 +177,7 @@ func (s *server) login(c *fiber.Ctx) error {
 		c.Cookie(&fiber.Cookie{
 			Name:     sessionCookie,
 			Value:    token,
-			Path:     s.cookiePath,
+			Path:     s.basePath,
 			HTTPOnly: true,
 			SameSite: fiber.CookieSameSiteLaxMode,
 			// Only over our own TLS: on plain HTTP the browser would drop it.
@@ -181,7 +186,7 @@ func (s *server) login(c *fiber.Ctx) error {
 	}
 
 	if data.RoomID != "" {
-		return c.Redirect(basePath(c.Path())+"chat/"+url.PathEscape(data.RoomID), fiber.StatusFound)
+		return c.Redirect(s.root(c)+"chat/"+url.PathEscape(data.RoomID), fiber.StatusFound)
 	}
 	return s.render(c, "home", PageData{
 		IsLoggedIn: true,
@@ -207,7 +212,7 @@ func (s *server) chat(c *fiber.Ctx) error {
 	}
 	session, ok := s.session(c)
 	if !ok {
-		return c.Redirect(basePath(c.Path())+"?rid="+url.QueryEscape(room), fiber.StatusFound)
+		return c.Redirect(s.root(c)+"?rid="+url.QueryEscape(room), fiber.StatusFound)
 	}
 	return s.render(c, "chat", PageData{
 		IsLoggedIn: true,

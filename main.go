@@ -1,95 +1,76 @@
 package main
 
 import (
-	"fmt"
-	"os"
 	"log"
+	"os"
+	"path/filepath"
+	"strconv"
 
-	"github.com/gofiber/fiber/v2"
-
-	"github.com/getsentry/sentry-go"
-	sentryfiber "github.com/getsentry/sentry-go/fiber"
-
-	handlers "msg.atrin.dev/mskas/handlers/socket"
-	"msg.atrin.dev/mskas/routers"
+	"msg.atrin.dev/mskas/handlers/socket"
 	"msg.atrin.dev/mskas/helpers"
-
-	// "crypto/tls"
+	"msg.atrin.dev/mskas/routers"
 )
 
-func init_sentry(app *fiber.App) {
+// Set by the release build.
+var (
+	Version = "dev"
+	Commit  = "unknown"
+	Date    = "unknown"
+)
 
-	if err := sentry.Init(sentry.ClientOptions{
-		Dsn:              "https://fc4d733811b0a2d8781b4a649a713377@o4506240933429248.ingest.us.sentry.io/4509107679854592",
-		TracesSampleRate: 1.0,
-	}); err != nil {
-		fmt.Printf("Sentry initialization failed: %v\n", err)
+func envInt(name string, fallback int) int {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
 	}
-
-	// Later in the code
-	sentryHandler := sentryfiber.New(sentryfiber.Options{
-		Repanic:         true,
-		WaitForDelivery: true,
-	})
-
-	enhanceSentryEvent := func(ctx *fiber.Ctx) error {
-		if hub := sentryfiber.GetHubFromContext(ctx); hub != nil {
-			uid := ctx.Params("uid")
-			if uid != "" {
-				hub.Scope().SetTag("req-uid", uid)
-			}
-		}
-		return ctx.Next()
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 {
+		log.Fatalf("%s must be a number, 0 for no limit", name)
 	}
-
-	app.Use(sentryHandler)
-
-	app.All("/", enhanceSentryEvent)
-
-	app.All("/", func(ctx *fiber.Ctx) error {
-		if hub := sentryfiber.GetHubFromContext(ctx); hub != nil {
-			hub.WithScope(func(scope *sentry.Scope) {
-				scope.SetExtra("unwantedQuery", "someQueryDataMaybe")
-				hub.CaptureMessage("User provided unwanted query string, but we recovered just fine")
-			})
-		}
-		return ctx.SendStatus(fiber.StatusOK)
-	})
-
+	return n
 }
 
-func generateConfig() (*fiber.Config, error) {
-	return &fiber.Config{}, nil
+// findAssets lets the binary be started from any directory: if templates/
+// isn't here, use the directory the binary is in.
+func findAssets() {
+	if _, err := os.Stat("templates"); err == nil {
+		return
+	}
+	if exe, err := os.Executable(); err == nil {
+		os.Chdir(filepath.Dir(exe))
+	}
 }
 
 func main() {
-	workers := make(chan struct{}, 100)
-	routers.SetWorkers(workers)
+	log.Printf("emsgkas %s (%s, %s)", Version, Commit, Date)
+	findAssets()
 
-	go handlers.MessageLoop()
-
-	config, err := generateConfig()
+	app, err := routers.NewApp(routers.Options{
+		Limits: socket.Limits{
+			Total:   envInt("MAX_CONNECTIONS", 500),
+			PerUser: envInt("MAX_CONNECTIONS_PER_USER", 5),
+			PerIP:   envInt("MAX_CONNECTIONS_PER_IP", 100),
+		},
+		SessionSecret: os.Getenv("SESSION_SECRET"),
+		BasePath:      os.Getenv("BASE_PATH"),
+	})
 	if err != nil {
-		log.Fatalln("Failed to generate config", err)
-		panic(err)
+		log.Fatalln("Failed to start, are templates/ and static/ next to the binary?", err)
 	}
-	app := fiber.New(*config)
 
-	// init_sentry(app)
-
-	routers.SetupRouters(app)
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "4000"
+	}
 
 	cert, err := helpers.GetCertificate()
 	if err != nil || cert == nil {
-		log.Println("Failed to load certificate, falling back to http mode", err)
-		if err := app.Listen(":" + os.Getenv("PORT")); err != nil {
-			panic(err)
-		}
+		log.Println("No certificate, using plain http", err)
+		err = app.Listen(":" + port)
 	} else {
-		if err := app.ListenTLSWithCertificate(":" + os.Getenv("PORT"), *cert); err != nil {
-			panic(err)
-		}
+		err = app.ListenTLSWithCertificate(":"+port, *cert)
 	}
-
-
+	if err != nil {
+		log.Fatalln(err)
+	}
 }

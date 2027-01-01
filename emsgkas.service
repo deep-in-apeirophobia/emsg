@@ -12,6 +12,9 @@ Environment="PORT=80"
 Environment="TLS_ENABLED=true"
 Environment="TLS_STRATEGY=generate"
 Environment="TLS_DOMAIN=127.0.0.1"
+# Optional. Put SESSION_SECRET=<32 or more random characters> in this file to
+# keep people logged in across restarts.
+EnvironmentFile=-/home/ubuntu/emsgkas/emsgkas.env
 
 [Install]
 WantedBy=multi-user.target

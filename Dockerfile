@@ -1,24 +1,20 @@
-FROM golang:1.24-alpine AS builder
-
-WORKDIR /app
-
-RUN apk update && apk add --no-cache git
-
+FROM golang:1.27-alpine AS build
+WORKDIR /src
 COPY go.mod go.sum ./
-
-RUN go env -w GOPRIVATE="hg.atrin.dev/*,github.com/hookgrab/*,git.atrin.dev/hookgrab/*"
 RUN go mod download
-
 COPY . .
+ARG VERSION=dev
+# The loader and the module must come from the same Go version.
+RUN cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" static/wasm_exec.js \
+ && GOOS=js GOARCH=wasm go build -trimpath -ldflags="-s -w" -o static/kasenc.wasm ./pkg/encryption \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o /emsgkas .
 
-RUN go build -o kaskade
-
-FROM alpine:latest AS runtime
-
+FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
-
-COPY --from=builder /app/kaskade /app/kaskade
-
+COPY --from=build /emsgkas ./
+COPY --from=build /src/static ./static
+COPY --from=build /src/templates ./templates
+ENV PORT=4000
 EXPOSE 4000
-
-CMD ["/app/kaskade"]
+USER 65532:65532
+ENTRYPOINT ["/app/emsgkas"]

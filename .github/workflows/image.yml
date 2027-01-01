@@ -1,0 +1,61 @@
+# Tests every pull request and push to main; pushes the image from main, tagged
+# with the full commit SHA that `ap deploy` asks for.
+name: image
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions: {}
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+      - run: go vet ./... && go test -race ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - run: make linux
+      - run: docker logout
+      - run: docker build -t emsg .
+      - name: Start the image the way the cluster does
+        run: |
+          docker run -d --name emsg -p 8080:8080 -e PORT=8080 -e BASE_PATH=/emsg \
+            --memory 64m --read-only --cap-drop ALL emsg
+          for path in healthz static/kasenc.wasm static/wasm_exec.js ""; do
+            curl -fsS --retry 10 --retry-all-errors --retry-delay 1 -o /dev/null "http://localhost:8080/$path"
+          done
+          docker logs emsg
+  publish:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker logout
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
+        run: |
+          docker build --build-arg VERSION="$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" -t "$IMAGE" .
+          docker push "$IMAGE"

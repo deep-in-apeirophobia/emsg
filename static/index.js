@@ -1,11 +1,23 @@
+// The largest message the server accepts: MaxMessageBytes in
+// handlers/socket/client.go.
+const maxMessageBytes = 32 * 1024;
+
+// The app's root, which is not "/" when a proxy serves it under a prefix.
+const appRoot = new URL(window.chatdata.base, location.href);
+
 var sock,
-	pingTimeout,
+	pingTimer,
+	retryDelay = 300,
 	isAlive = false;
 
-if ("Notification" in window) {
-	Notification.requestPermission().then((permission) => {
-		console.log("Notification permission", permission);
-	});
+// Browsers only allow notifications on https and localhost. On plain http the
+// API is missing or always refuses, and the chat works without it.
+if (window.isSecureContext && "Notification" in window) {
+	try {
+		Notification.requestPermission();
+	} catch (e) {
+		console.log("Notifications are not available");
+	}
 }
 
 const msgcnt = document.getElementById("messages");
@@ -13,10 +25,8 @@ const msgcnt = document.getElementById("messages");
 const encModal = document.getElementById("encKeyDia");
 const encInput = encModal.querySelector("input")
 const encMessage = encModal.querySelector("#message")
-const encConfirmBtn = encModal.querySelector("#confirmBtn")
 
 var encryptionKey = ""
-var encryptionLoaded = false
 
 const go = new Go()
 
@@ -24,25 +34,37 @@ function updateEncryptionKey(newkey) {
 	encryptionKey = newkey;
 
 	const failedmessages = msgcnt.querySelectorAll("span[data-encfailed]")
+	if (!failedmessages.length) return;
 
-	for (let msg of failedmessages) {
-		const res = AESDecrypt(msg.dataset.encval, encryptionKey)
-		if (res.error) {
-			msg.innerText = res.error;
-			msg.dataset.encfailed = true;
-		} else {
-			delete msg.dataset.encfailed;
-			msg.innerText = res.result;
+	loadEncryptionModule().then(() => {
+		for (let msg of failedmessages) {
+			const res = AESDecrypt(msg.dataset.encval, encryptionKey)
+			if (res.error) {
+				msg.innerText = res.error;
+				msg.dataset.encfailed = true;
+			} else {
+				delete msg.dataset.encfailed;
+				msg.innerText = res.result;
+			}
 		}
-	}
-
+	}).catch(console.error)
 }
+
+// Opened from here and not with a "command" attribute, which only works in
+// browsers from 2025 on.
+function openEncryptionDialog(message) {
+	encMessage.innerText = message || "";
+	if (!encModal.open) encModal.showModal();
+}
+document.getElementById("encKeyBtn").addEventListener("click", () => openEncryptionDialog());
+document.getElementById("cancelBtn").addEventListener("click", () => encModal.close("cancel"));
 
 encModal.addEventListener("close", (e) => {
 	if (encModal.returnValue == "cancel")
 		return
 	if (encModal.returnValue)
 		updateEncryptionKey(encInput.value)
+	encModal.returnValue = ""
 })
 
 const userColors = [
@@ -134,19 +156,18 @@ async function handleUserMessage(msg) {
 	msgtext.classList.add("message")
 	if (msg.type === "ENCRYPTED_MESSAGE") {
 		msgtext.dataset.encval = msg.message;
-		if (!encryptionLoaded || !AESDecrypt) {
-			await loadEncryptionModule()
-
-		}
-		const res = AESDecrypt(msg.message, encryptionKey)
+		const res = await loadEncryptionModule().then(
+			() => AESDecrypt(msg.message, encryptionKey),
+			() => ({ error: "Could not load the encryption module, check the connection" }),
+		)
 		if (res.error) {
 			msgtext.innerText = res.error;
 			msgtext.dataset.encfailed = true;
-			encMessage.innerText = "Decryption failed: " + res.error
-			encModal.showModal()
+			openEncryptionDialog("Decryption failed: " + res.error)
 		} else
 			msgtext.innerText = res.result;
 	} else {
+		// The server has already escaped the HTML.
 		msgtext.innerHTML = msg.message;
 	}
 	newmsg.appendChild(msgtext);
@@ -167,13 +188,8 @@ async function handleUserMessage(msg) {
 	}
 }
 
-function handleMessage(e) {
-	const msg = JSON.parse(e.data);
-
-	if (msg.type === "PONG") {
-		isAlive = true;
-		return;
-	} else if (msg.type === "JOINED") {
+function showMessage(msg) {
+	if (msg.type === "JOINED") {
 		return handleJoinMessage(msg);
 	} else if (msg.type === "LEFT") {
 		return handleLeaveMessage(msg);
@@ -184,12 +200,24 @@ function handleMessage(e) {
 	}
 }
 
-function waitForConnection(callback, interval) {
-	if (sock.readyState === 1) {
-		callback();
-	} else {
-		setTimeout(() => waitForConnection(callback, interval), interval);
+// Loading the encryption module takes a moment. Showing one message at a time
+// keeps them in order.
+var messageQueue = Promise.resolve();
+
+function handleMessage(e) {
+	const msg = JSON.parse(e.data);
+
+	if (msg.type === "PONG") {
+		isAlive = true;
+		return;
 	}
+	messageQueue = messageQueue.then(() => showMessage(msg)).catch(console.error);
+}
+
+function setStatus(content) {
+	const status = document.getElementById("conn-stat");
+	status.replaceChildren(content);
+	status.classList.toggle("hidden", !content);
 }
 
 function pingInterval(interval = 5000) {
@@ -204,59 +232,86 @@ function pingInterval(interval = 5000) {
 			type: "PING",
 		}),
 	);
-	setTimeout(() => pingInterval(interval), interval);
+	pingTimer = setTimeout(() => pingInterval(interval), interval);
+}
+
+// A restarted server may not know this login any more. Offer a link instead of
+// reloading, which would clear the messages on screen.
+async function isLoggedOut() {
+	try {
+		const res = await fetch(location.href, { redirect: "manual" });
+		return res.type === "opaqueredirect";
+	} catch (e) {
+		return false; // no connection, keep trying
+	}
 }
 
 function init() {
-	sock = new WebSocket(`/ws/${window.chatdata.room_id}`);
+	// Older browsers need the full ws:// address.
+	const url = new URL("ws/" + encodeURIComponent(window.chatdata.room_id), appRoot);
+	url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+	sock = new WebSocket(url.href);
+	let opened = false;
 
 	sock.addEventListener("open", function() {
-		document.getElementById("conn-stat").classList.add("hidden");
-		waitForConnection(function() {
-			isAlive = true;
-			pingInterval();
-		}, 300);
+		opened = true;
+		isAlive = true;
+		setStatus("");
+		pingInterval();
 	});
 
-	sock.addEventListener("close", function() {
-		sock.removeEventListener("message", handleMessage);
-		document.getElementById("conn-stat").classList.remove("hidden");
-		setTimeout(() => {
-			init();
-		}, 300);
+	sock.addEventListener("close", async function(e) {
+		clearTimeout(pingTimer);
+		// The server gives a reason when it is full or this client is too slow.
+		setStatus(e.reason ? `Disconnected: ${e.reason}` : "Connecting...");
+		retryDelay = opened && !e.reason ? 300 : Math.min(retryDelay * 2, 10000);
+
+		if (!opened && await isLoggedOut()) {
+			const link = document.createElement("a");
+			link.href = location.href;
+			link.className = "underline";
+			link.innerText = "The server logged you out. Log in again";
+			setStatus(link);
+			return;
+		}
+		setTimeout(init, retryDelay);
 	});
 	sock.addEventListener("message", handleMessage);
 }
 
-function handleSubmit(e) {
+async function handleSubmit(e) {
 	e.preventDefault();
-	if (!sock) return;
 	const input = document.getElementById("msgbox");
 	const text = input.value;
+	const msg = {
+		message: text,
+		type: "TEXT_MESSAGE",
+	};
 
 	if (encryptionKey) {
-		const result = AESEncrypt(text, encryptionKey)
-		if (result.result) {
-			sock.send(
-				JSON.stringify({
-					...window.chatdata,
-					message: result.result,
-					type: "ENCRYPTED_MESSAGE",
-				}),
-			);
-		} else {
-			console.error(result.error)
+		try {
+			await loadEncryptionModule();
+		} catch (err) {
+			alert("Not sent: the encryption module did not load. Check the connection and try again.");
 			return;
 		}
-	} else {
-		sock.send(
-			JSON.stringify({
-				...window.chatdata,
-				message: text,
-				type: "TEXT_MESSAGE",
-			}),
-		);
+		const result = AESEncrypt(text, encryptionKey)
+		if (!result.result) {
+			alert("Not sent: " + result.error);
+			return;
+		}
+		msg.message = result.result;
+		msg.type = "ENCRYPTED_MESSAGE";
 	}
+
+	const data = JSON.stringify(msg);
+	if (new TextEncoder().encode(data).length > maxMessageBytes) {
+		alert("This message is too long. Send it in smaller parts.");
+		return;
+	}
+	// Without a connection, keep the text in the box.
+	if (!sock || sock.readyState !== WebSocket.OPEN) return;
+	sock.send(data);
 
 	input.value = "";
 }
@@ -282,15 +337,24 @@ function handleKeyPressEvent(e) {
 }
 
 
-function loadEncryptionModule() {
-	return WebAssembly.instantiateStreaming(fetch("/static/kasenc.wasm"), go.importObject)
-		.then(result => {
-			go.run(result.instance);
-			encryptionLoaded = true
-			return true
-		});
+var encryptionModule = null;
 
+// Loads the module once. After a failed download, the next call tries again.
+function loadEncryptionModule() {
+	if (!encryptionModule) {
+		encryptionModule = fetch(new URL("static/kasenc.wasm", appRoot))
+			.then(res => {
+				if (!res.ok) throw new Error("HTTP " + res.status);
+				return res.arrayBuffer();
+			})
+			.then(bytes => WebAssembly.instantiate(bytes, go.importObject))
+			.then(result => {
+				go.run(result.instance);
+			});
+		encryptionModule.catch(() => { encryptionModule = null; });
+	}
+	return encryptionModule;
 }
-loadEncryptionModule()
+loadEncryptionModule().catch(console.error)
 
 init();

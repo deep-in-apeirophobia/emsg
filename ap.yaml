@@ -1,0 +1,13 @@
+# How `ap deploy` runs this service. No tag on the image: the checked-out commit.
+name: emsg
+image: ghcr.io/deep-in-apeirophobia/emsg
+port: 8080
+size: small
+health_path: /healthz
+env:
+  PORT: "8080"
+  BASE_PATH: /emsg
+  GOMEMLIMIT: 48MiB
+  MAX_CONNECTIONS: "100"
+  # Everyone arrives from the proxy's address here.
+  MAX_CONNECTIONS_PER_IP: "0"

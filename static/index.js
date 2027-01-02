@@ -8,7 +8,7 @@ const appRoot = new URL(window.chatdata.base, location.href);
 var sock,
 	pingTimer,
 	retryDelay = 300,
-	isAlive = false;
+	pingSentAt = 0; // 0 when no reply is pending
 
 // Browsers only allow notifications on https and localhost. On plain http the
 // API is missing or always refuses, and the chat works without it.
@@ -208,7 +208,7 @@ function handleMessage(e) {
 	const msg = JSON.parse(e.data);
 
 	if (msg.type === "PONG") {
-		isAlive = true;
+		pingSentAt = 0;
 		return;
 	}
 	messageQueue = messageQueue.then(() => showMessage(msg)).catch(console.error);
@@ -220,18 +220,22 @@ function setStatus(content) {
 	status.classList.toggle("hidden", !content);
 }
 
+// A slow line can take many seconds to answer. Reconnecting loses the messages
+// sent in between, so only give up when the line looks dead.
+const pongDeadline = 30000;
+
 function pingInterval(interval = 5000) {
-	if (!isAlive) {
+	if (!pingSentAt) {
+		pingSentAt = Date.now();
+		sock.send(
+			JSON.stringify({
+				type: "PING",
+			}),
+		);
+	} else if (Date.now() - pingSentAt > pongDeadline) {
 		sock.close();
 		return;
 	}
-	isAlive = false;
-
-	sock.send(
-		JSON.stringify({
-			type: "PING",
-		}),
-	);
 	pingTimer = setTimeout(() => pingInterval(interval), interval);
 }
 
@@ -259,7 +263,7 @@ function init() {
 
 	sock.addEventListener("open", function() {
 		opened = true;
-		isAlive = true;
+		pingSentAt = 0;
 		setStatus("");
 		pingInterval();
 	});
@@ -293,9 +297,13 @@ async function handleSubmit(e) {
 	};
 
 	if (encryptionKey) {
+		const connected = () => sock && sock.readyState === WebSocket.OPEN;
 		try {
+			if (!encryptionLoaded && connected()) setStatus("Loading encryption, your message is waiting...");
 			await loadEncryptionModule();
+			if (connected()) setStatus("");
 		} catch (err) {
+			if (connected()) setStatus("");
 			alert("Not sent: the encryption module did not load. Check the connection and try again.");
 			return;
 		}
@@ -343,6 +351,7 @@ function handleKeyPressEvent(e) {
 
 
 var encryptionModule = null;
+var encryptionLoaded = false;
 
 // Loads the module once. After a failed download, the next call tries again.
 function loadEncryptionModule() {
@@ -355,6 +364,7 @@ function loadEncryptionModule() {
 			.then(bytes => WebAssembly.instantiate(bytes, go.importObject))
 			.then(result => {
 				go.run(result.instance);
+				encryptionLoaded = true;
 			});
 		encryptionModule.catch(() => { encryptionModule = null; });
 	}

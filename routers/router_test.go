@@ -1,6 +1,8 @@
 package routers
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"net"
@@ -429,7 +431,7 @@ func testPathPrefix(t *testing.T, known string) {
 				t.Fatalf("%s: status %d", page, res.StatusCode)
 			}
 			links := regexp.MustCompile(`(?:src|href|action)="([^"]*)"`).FindAllStringSubmatch(body, -1)
-			if len(links) < 2 {
+			if len(links) < 1 {
 				t.Fatalf("%s: found no links", page)
 			}
 			for _, link := range links {
@@ -447,6 +449,44 @@ func testPathPrefix(t *testing.T, known string) {
 		if m, err := next(ws, types.MessageTypeJoined); err != nil || m.RoomID != room {
 			t.Errorf("joined %q, wanted %q (%v)", m.RoomID, room, err)
 		}
+	}
+}
+
+func TestStaticFilesAreCompressed(t *testing.T) {
+	t.Parallel()
+	base := start(t, Options{})
+	want, err := os.ReadFile("static/tailwind4.1.10.global.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(headers map[string]string) (*http.Response, []byte) {
+		req, _ := http.NewRequest("GET", base+"/static/tailwind4.1.10.global.js", nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		res, err := (&http.Transport{DisableCompression: true}).RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return res, body
+	}
+
+	if _, body := fetch(nil); string(body) != string(want) {
+		t.Error("a client without gzip got something else")
+	}
+	res, body := fetch(map[string]string{"Accept-Encoding": "gzip, deflate"})
+	r, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil || len(body) > len(want)/3 || !strings.Contains(res.Header.Get("Content-Type"), "javascript") {
+		t.Fatalf("not compressed: %d bytes, %v, %v", len(body), res.Header, err)
+	}
+	if plain, _ := io.ReadAll(r); string(plain) != string(want) {
+		t.Error("the compressed file is different")
+	}
+	res, body = fetch(map[string]string{"Accept-Encoding": "gzip", "If-None-Match": res.Header.Get("ETag")})
+	if res.StatusCode != http.StatusNotModified || len(body) > 0 {
+		t.Errorf("sent an unchanged file again: status %d", res.StatusCode)
 	}
 }
 

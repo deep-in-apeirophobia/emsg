@@ -89,13 +89,9 @@ func NewApp(opts Options) (*fiber.App, error) {
 	})
 
 	app.Get("/healthz", func(c *fiber.Ctx) error { return c.SendString("ok") })
-	app.Static("/static", "./static", fiber.Static{
-		// The encryption module and its loader must come from the same release.
-		ModifyResponse: func(c *fiber.Ctx) error {
-			c.Set(fiber.HeaderCacheControl, "no-cache")
-			return nil
-		},
-	})
+	if err := serveStatic(app, "/static", "./static"); err != nil {
+		return nil, err
+	}
 	app.Get("/", s.home)
 	app.Post("/", s.login)
 	app.Post("/login", s.login)

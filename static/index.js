@@ -297,9 +297,13 @@ async function handleSubmit(e) {
 	};
 
 	if (encryptionKey) {
+		const connected = () => sock && sock.readyState === WebSocket.OPEN;
 		try {
+			if (!encryptionLoaded && connected()) setStatus("Loading encryption, your message is waiting...");
 			await loadEncryptionModule();
+			if (connected()) setStatus("");
 		} catch (err) {
+			if (connected()) setStatus("");
 			alert("Not sent: the encryption module did not load. Check the connection and try again.");
 			return;
 		}
@@ -347,6 +351,7 @@ function handleKeyPressEvent(e) {
 
 
 var encryptionModule = null;
+var encryptionLoaded = false;
 
 // Loads the module once. After a failed download, the next call tries again.
 function loadEncryptionModule() {
@@ -359,6 +364,7 @@ function loadEncryptionModule() {
 			.then(bytes => WebAssembly.instantiate(bytes, go.importObject))
 			.then(result => {
 				go.run(result.instance);
+				encryptionLoaded = true;
 			});
 		encryptionModule.catch(() => { encryptionModule = null; });
 	}
